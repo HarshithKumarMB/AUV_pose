@@ -203,7 +203,7 @@ def parse_args() -> argparse.Namespace:
     "--out",
     type=Path,
     required=True,
-    help="raw log directory to write, e.g. ~/data/auv_pose/surveys_v3/pass0",
+    help="raw log directory to write, e.g. ~/data/auv_pose/dam/pass0",
   )
   parser.add_argument(
     "--force", action="store_true", help="overwrite --out if it exists"

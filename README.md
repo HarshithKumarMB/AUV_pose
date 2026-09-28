@@ -15,6 +15,9 @@ nix run .#sim -- -c "python -c \"import holoocean; holoocean.install('Ocean')\""
 
 ## Pipeline
 
+`experiments/dam.sh OUT_DIR` runs the whole Dam experiment: four survey
+passes, a figure-8 test track, the map fit (~14 h) and its score. The steps:
+
 | Step | Command |
 |---|---|
 | Survey | `experiments/survey.py --out pass0 --yaw 0` |

@@ -1,6 +1,6 @@
 """Register survey passes to each other, then fit the map on every sounding.
 
-    python experiments/train_map.py ~/data/auv_pose/surveys_v4/pass*_smoothed.csv
+    python experiments/train_map.py pass0_smoothed.csv pass90_smoothed.csv
 
 Each CSV is one pass. Writes the checkpoint and a PNG render beside it. Vecchia
 GP by default; ``--method svgp`` fits the SVGP baseline.
