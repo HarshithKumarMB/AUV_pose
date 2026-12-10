@@ -305,7 +305,9 @@ ax.invert_zaxis()
 
 plt.tight_layout()
 # Save figure
-plt.savefig("gp_bathymetry_surface.png", dpi=300, bbox_inches="tight")
+import os
+os.makedirs("imgs", exist_ok=True)
+plt.savefig("imgs/gp_bathymetry_surface.png", dpi=300, bbox_inches="tight")
 plt.show()
 
 
