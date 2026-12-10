@@ -7,7 +7,7 @@ attitude is estimated and the model is linear.
 
 State (9): pN pE pD | vN vE vD | b_aN b_aE b_aD
 
-Writes smoothed_nav.csv, imgs/smoother.png, dead_reckoning.csv and
+Writes smoothed_nav.csv, dead_reckoning.csv and
 imgs/dead_reckoning_vs_gps.png.
 """
 
@@ -218,7 +218,6 @@ def main():
     for name, xs in (("dead reckoning", xs_dr), ("smoother", xs_s)):
         e = np.hypot(*(xs[k][:, :2] - gps[["north", "east"]].values[: k.sum()]).T)
         print(f"{name:15s} horizontal error vs GPS: final {e[-1]:.3f} m, max {e.max():.3f} m")
-    plot(t, xs_s, gps, xs_dr)
     plot_dr(xs_dr, xs_s, gps)
 
 
@@ -265,42 +264,6 @@ def plot_dr(xs_dr, xs_s, gps):
     ax.legend(frameon=False, loc="lower left", fontsize=9)
     style(ax)
     save(fig, "dead_reckoning_vs_gps.png")
-
-
-def plot(t, xs_s, gps, xs_dr):
-    import matplotlib.pyplot as plt
-
-    fig = plt.figure(figsize=(14, 8), facecolor=SURFACE)
-    gs = fig.add_gridspec(2, 2, width_ratios=[1.1, 1])
-    ax_map = fig.add_subplot(gs[:, 0])
-    ax_d = fig.add_subplot(gs[0, 1])
-    ax_v = fig.add_subplot(gs[1, 1], sharex=ax_d)
-
-    ax_map.plot(gps.east, gps.north, "o", ms=3.5, color=INK_2, alpha=0.6, label="GPS")
-    ax_map.plot(xs_dr[:, 1], xs_dr[:, 0], color=DR, lw=1.6, label="IMU")
-    ax_map.plot(xs_s[:, 1], xs_s[:, 0], color=SMOOTH, lw=2, label="GPS+IMU")
-    ax_map.set_xlabel("East [m]")
-    ax_map.set_ylabel("North [m]")
-    ax_map.set_aspect("equal", adjustable="datalim")
-    ax_map.set_title("Horizontal track", loc="left", color=INK)
-    ax_map.legend(frameon=False)
-
-    ax_d.plot(gps.time, gps.down, "o", ms=2.5, color=INK_2, alpha=0.6, label="GPS")
-    ax_d.plot(t, xs_dr[:, 2], color=DR, lw=1.6, label="IMU")
-    ax_d.plot(t, xs_s[:, 2], color=SMOOTH, lw=2, label="GPS+IMU")
-    ax_d.invert_yaxis()
-    ax_d.set_ylabel("Down [m]")
-    ax_d.set_title("Depth", loc="left", color=INK)
-
-    ax_v.plot(t, np.hypot(xs_dr[:, 3], xs_dr[:, 4]), color=DR, lw=1.6)
-    ax_v.plot(t, np.hypot(xs_s[:, 3], xs_s[:, 4]), color=SMOOTH, lw=2)
-    ax_v.set_ylabel("Speed [m/s]")
-    ax_v.set_xlabel("Time [s]")
-    ax_v.set_title("Horizontal speed", loc="left", color=INK)
-
-    for ax in (ax_map, ax_d, ax_v):
-        style(ax)
-    save(fig, "smoother.png")
 
 
 if __name__ == "__main__":
