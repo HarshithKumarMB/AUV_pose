@@ -7,9 +7,28 @@ import pickle
 import pickle
 import torch
 import gpytorch
+from scipy.linalg import cho_factor, cho_solve
 from filterpy.kalman import UnscentedKalmanFilter, MerweScaledSigmaPoints
 from matplotlib.patches import Ellipse
-import gpboost as gpb
+from bathymetry_map import BathymetryMap
+
+# IMU noise, Pixhawk (assumed MPU-6000), PS-MPU-6000A-00 rev 3.4, sec. 6.2:
+# accel noise PSD 400 ug/sqrt(Hz). Same values as build_dr_gt.py.
+G0 = 9.80665
+SIGMA_ACC = 400e-6 * G0  # accel noise density [m/s^2/sqrt(Hz)]
+
+# Accelerometer bias model.
+# Initial value from the stationary start; its sigma is the averaging error of
+# that mean, sigma_acc / sqrt(T_STILL). This omits misalignment and turn-on
+# effects, so it is a lower bound. The random walk is not in the datasheet
+# (engineering guess, as in build_dr_gt.py).
+T_STILL = 2.0                              # vehicle is still for the first 2 s [s]
+SIGMA_BACC0 = SIGMA_ACC / np.sqrt(T_STILL)  # initial bias sigma [m/s^2] (~2.8e-3)
+SIGMA_BACC_RW = 1e-4     # bias random walk [m/s^2/sqrt(s)]
+
+# Initial position/velocity: starts at the first GPS fix, at rest.
+SIGMA_POS0 = 1.0         # [m]
+SIGMA_VEL0 = 0.05        # [m/s] (as in build_dr_gt.py)
 
 
 class EKF:
@@ -17,13 +36,16 @@ class EKF:
         print("Initializing UKF...")
 
         # State:
-        # [x, y, z, vx, vy, vz]
-        self.dim_x = 6
+        # [x, y, z, vx, vy, vz, b_ax, b_ay, b_az]
+        self.dim_x = 9
         self.dim_z = 4
 
         points = MerweScaledSigmaPoints(
             n=self.dim_x,
-            alpha=0.1,
+            # alpha=1, kappa=0 gives lambda=0, so the centre covariance weight
+            # Wc0 = 1 - alpha^2 + beta = 2 >= 0 and the predicted P stays PSD
+            # (alpha=0.1 gave Wc0 = -96).
+            alpha=1.0,
             beta=2.0,
             kappa=0.0
         )
@@ -39,7 +61,8 @@ class EKF:
 
         self.ekf.x = np.zeros(self.dim_x)
 
-        self.ekf.P = np.eye(self.dim_x)
+        self.ekf.P = np.diag([SIGMA_POS0**2] * 3 + [SIGMA_VEL0**2] * 3
+                             + [SIGMA_BACC0**2] * 3)
 
         self.ekf.R = np.diag([
             0.5,   # position x
@@ -48,7 +71,6 @@ class EKF:
             0.5    # depth
         ])
 
-        self.sigma_a = 0.5
 
         self.filtered_x = []
         self.filtered_P = []
@@ -69,9 +91,10 @@ class EKF:
     #################################################################
     def fx(self, x, dt):
 
-        px, py, pz, vx, vy, vz = x
+        px, py, pz, vx, vy, vz, bx, by, bz = x
 
-        ax, ay, az = self.current_acc
+        # Bias-corrected acceleration
+        ax, ay, az = self.current_acc - np.array([bx, by, bz])
 
         px = px + vx * dt + 0.5 * ax * dt**2
         py = py + vy * dt + 0.5 * ay * dt**2
@@ -87,7 +110,10 @@ class EKF:
             pz,
             vx,
             vy,
-            vz
+            vz,
+            bx,     # biases: random walk, mean unchanged
+            by,
+            bz
         ])
 
         # Optional sonar correction
@@ -133,21 +159,22 @@ class EKF:
         self.current_depth = depth_m
         self.current_sound = sound
 
-        q_pos = 0.5 * dt**2 * self.sigma_a
-        q_vel = dt * self.sigma_a
-
-        self.ekf.Q = np.diag([
-            q_pos**2,
-            q_pos**2,
-            q_pos**2,
-            q_vel**2,
-            q_vel**2,
-            q_vel**2
-        ]) * 10
+        # White-noise acceleration (datasheet density) integrated over dt,
+        # per axis: [[dt^3/3, dt^2/2], [dt^2/2, dt]] * SIGMA_ACC^2.
+        q = SIGMA_ACC**2
+        I3 = np.eye(3)
+        Q = np.zeros((9, 9))
+        Q[0:3, 0:3] = q * dt**3 / 3 * I3
+        Q[0:3, 3:6] = q * dt**2 / 2 * I3
+        Q[3:6, 0:3] = q * dt**2 / 2 * I3
+        Q[3:6, 3:6] = q * dt * I3
+        Q[6:9, 6:9] = SIGMA_BACC_RW**2 * dt * I3
+        self.ekf.Q = Q
 
         P_prev = self.ekf.P.copy()
 
         self.ekf.predict(dt=dt)
+        self.ekf.P = 0.5 * (self.ekf.P + self.ekf.P.T)
 
         #self.predicted_x.append(self.ekf.x.copy())
         #self.predicted_P.append(self.ekf.P.copy())
@@ -171,6 +198,7 @@ class EKF:
         ])
 
         self.ekf.update(z)
+        self.ekf.P = 0.5 * (self.ekf.P + self.ekf.P.T)
 
         self.filtered_x.append(self.ekf.x.copy())
         self.filtered_P.append(self.ekf.P.copy())
@@ -205,9 +233,13 @@ class EKF:
         for k in range(N - 2, -1, -1):
             P_f = self.filtered_P[k]
             P_pred = self.predicted_P[k+1]
-            F = np.array([[1,0,0,dt,0,0],[0,1,0,0,dt,0],[0,0,1,0,0,dt],[0,0,0,1,0,0],[0,0,0,0,1,0],[0,0,0,0,0,1]]) 
+            F = np.eye(9)
+            F[0:3, 3:6] = np.eye(3) * dt
+            F[0:3, 6:9] = -0.5 * dt**2 * np.eye(3)
+            F[3:6, 6:9] = -dt * np.eye(3)
             #C = self.cross_cov[k]
-            G = P_f @ F.T @ np.linalg.inv(P_pred)
+            # G = P_f F^T P_pred^-1 via Cholesky of P_pred (no explicit inverse)
+            G = cho_solve(cho_factor(P_pred), F @ P_f.T).T
             dx = (smoothed_x[k + 1]- self.predicted_x[k+1])
             smoothed_x[k] = (self.filtered_x[k]+ G @ dx)
             smoothed_P[k] = (P_f + G @ (smoothed_P[k + 1] - P_pred)@ G.T)
@@ -217,71 +249,28 @@ class EKF:
     
 
 
-with open("vecchia_bathymetry1.pkl", "rb") as f:
-    checkpoint = pickle.load(f)
-
-X_scaled = checkpoint["X_scaled"]
-y_scaled = checkpoint["y_scaled"]
-
-x_scaler = checkpoint["x_scaler"]
-y_mean = checkpoint["y_mean"]
-y_std = checkpoint["y_std"]
-
-cov_pars = checkpoint["cov_pars"]
-n_neighbors = checkpoint["n_neighbors"]
 print("Loading bathymetry GP model...")
 
-gp_model = gpb.GPModel(
-    gp_coords=X_scaled,
-    cov_function="matern",
-    cov_fct_shape=1.5,
-    gp_approx="vecchia",
-    num_neighbors=n_neighbors
-)
-
-gp_model.fit(
-    y=y_scaled
-)
+# Restores the GP with its saved covariance parameters (no refit).
+bathymetry = BathymetryMap("vecchia_bathymetry1.pkl")
 
 print("GPBoost model ready")
 
-df = pd.read_csv("/home/harshith/sims/HoloOcean-release/simulated_imu.csv")
 
-
-
-
-def predict_depth(x, y):
-
-    X = np.array([[x, y]])
-
-    X_scaled_pred = x_scaler.transform(X)
-
-    pred = gp_model.predict(
-        gp_coords_pred=X_scaled_pred,
-        predict_var=True
-    )
-
-    depth = (
-        pred["mu"][0] * y_std
-        + y_mean
-    )
-
-    sigma = (
-        np.sqrt(pred["var"][0])
-        * y_std
-    )
-
-    return depth, sigma
+def predict_depth(n, e):
+    """Seabed depth (positive down) and std at NED north n, east e [m]."""
+    depth, sigma = bathymetry.depth_ned(n, e)
+    return depth[0], sigma[0]
 
 
 ###############################################################################
 # LOAD CSV FILES
 ###############################################################################
 
-imu_df = pd.read_csv("simulated_imu.csv")
+imu_df = pd.read_csv("field_imu(in).csv")
 
 gps_df = pd.read_csv(
-    "gps_ned.csv",
+    "gps_ned(in).csv",
     header=None,
     names=["x", "y", "z"]
 )
@@ -294,7 +283,27 @@ print(f"GPS samples : {len(gps_df)}")
 # RUN UKF
 ###############################################################################
 
+###############################################################################
+# GRAVITY AND ACCELEROMETER BIAS FROM THE STATIONARY START
+#
+# ax, ay are north/east; az is up and includes gravity. Gravity is taken as
+# the mean az while still; the state z is NED down, so a_down = g - az.
+###############################################################################
+
+still = imu_df["time"] < T_STILL
+g_still = imu_df.loc[still, "az"].mean()
+acc_ned = np.column_stack([
+    imu_df["ax"].values,
+    imu_df["ay"].values,
+    g_still - imu_df["az"].values
+])
+bias0 = acc_ned[still.values].mean(axis=0)   # down is 0 by construction
+
+print(f"Gravity (still) : {g_still:.4f} m/s^2")
+print(f"Initial bias    : {bias0} m/s^2")
+
 ekf = EKF()
+ekf.ekf.x[6:9] = bias0
 
 results = []
 
@@ -323,35 +332,22 @@ for i in range(len(imu_df)):
     # IMU ACCELERATION
     ###########################################################################
 
-    acc = np.array([
-        row["ax"],
-        row["ay"],
-        row["az"]
-    ])
+    acc = acc_ned[i]
 
     ###########################################################################
-    # GPS MEASUREMENT (ONLY EVERY 100 IMU SAMPLES)
+    # GPS EPOCH (EVERY 100 IMU SAMPLES)
+    #
+    # GPS is a reference only (used for evaluation below); the filter is not
+    # conditioned on it. Epochs are kept so the stored states line up with
+    # the GPS fixes.
     ###########################################################################
 
     gps_update = False
 
-    position_meas = None
-
-    depth = np.array([0.0])
-
     if (i % gps_interval == 0) and (gps_idx < len(gps_df)):
 
-        gps_row = gps_df.iloc[gps_idx]
-        '''if gps_row["z"] > 0:
-            gps_row["z"] = gps_row["z"]'''
-
-        position_meas = np.array([
-            gps_row["x"],
-            gps_row["y"],
-            gps_row["z"]
-        ])
-
-        gp_depth, gp_sigma = predict_depth(gps_row["x"], (gps_row["y"]))
+        # GP queried at the current estimate, not at the GPS fix.
+        gp_depth, gp_sigma = predict_depth(ekf.ekf.x[0], ekf.ekf.x[1])
         sound = np.array([gp_depth])
 
         gps_update = True
@@ -360,18 +356,22 @@ for i in range(len(imu_df)):
 
     ###########################################################################
     # PREDICT
+    #
+    # depth_m = 0.0 pulls z toward the surface (pD ~ 0) at every step; this
+    # replaces the GPS height that was blended in at GPS epochs.
     ###########################################################################
 
     x_pred = ekf.predict(
         acc=acc,
         sonar_vel=None,
-        depth_m=position_meas[2] if position_meas is not None else 0.0,
+        depth_m=0.0,
         dt=dt,
         sound=np.array([sound])
     )
 
     ###########################################################################
-    # UPDATE ONLY WHEN GPS IS AVAILABLE
+    # NO MEASUREMENT UPDATE: store the prediction as the filtered state at
+    # GPS epochs so the RTS smoother and the evaluation still run.
     ###########################################################################
 
     if gps_update:
@@ -380,15 +380,10 @@ for i in range(len(imu_df)):
         ekf.predicted_P.append(ekf.ekf.P.copy())
         ekf.cross_cov.append(ekf.ekf.P.copy())
 
-        x_upd = ekf.update(
-            position_meas=position_meas,
-            depth=position_meas[2] if position_meas is not None else 0.0,
-            sound=None
-        )
+        ekf.filtered_x.append(ekf.ekf.x.copy())
+        ekf.filtered_P.append(ekf.ekf.P.copy())
 
-    else:
-
-        x_upd = ekf.x.flatten()
+    x_upd = ekf.x.flatten()
 
     ###########################################################################
     # STORE RESULTS
@@ -418,12 +413,12 @@ for i in range(len(imu_df)):
     }
 
     # Add filter mean
-    for j in range(6):
+    for j in range(9):
         result[f"mu_{j}"] = ekf.ekf.x[j]
 
     # Add covariance matrix
-    for r in range(6):
-        for c in range(6):
+    for r in range(9):
+        for c in range(9):
             result[f"P_{r}_{c}"] = ekf.ekf.P[r, c]
 
     results.append(result)
@@ -466,12 +461,12 @@ for k, x in enumerate(smoothed_x):
         "vz": x[5]
     }
     # Store full smoothed mean
-    for j in range(6):
+    for j in range(9):
         entry[f"mu_{j}"] = smoothed_x[k][j]
 
     # Store smoothed covariance
-    for r in range(6):
-        for c in range(6):
+    for r in range(9):
+        for c in range(9):
             entry[f"P_{r}_{c}"] = smoothed_P[k][r, c]
 
     smooth_results.append(entry)
