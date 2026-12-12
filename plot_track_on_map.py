@@ -1,7 +1,7 @@
 """GPS track and ground truth over the GP bathymetry map.
 
 Assumes the map's local (easting, northing) and the GPS NED frame share the
-same origin. Reads vecchia_bathymetry1.pkl, smoothed_nav.csv (build_dr_gt.py)
+same origin. Reads vecchia_field.pkl (fit_field_gp.py), smoothed_nav.csv (build_dr_gt.py)
 and gps_ned(in).csv. Writes imgs/track_on_map.png.
 """
 

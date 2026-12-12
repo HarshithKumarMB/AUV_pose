@@ -1,6 +1,6 @@
 """Vecchia GP bathymetry map restored from a gp.py checkpoint.
 
-The checkpoint (e.g. vecchia_bathymetry1.pkl) holds the training data, the
+The checkpoint (e.g. vecchia_field.pkl from fit_field_gp.py) holds the training data, the
 scalers and the fitted covariance parameters. The model is rebuilt with those
 parameters fixed; it is not refitted.
 
@@ -23,7 +23,7 @@ COV_FCT_SHAPE = 1.5
 
 
 class BathymetryMap:
-    def __init__(self, path="vecchia_bathymetry1.pkl"):
+    def __init__(self, path="vecchia_field.pkl"):
         with open(path, "rb") as f:
             ckpt = pickle.load(f)
 

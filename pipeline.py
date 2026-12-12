@@ -252,7 +252,7 @@ class EKF:
 print("Loading bathymetry GP model...")
 
 # Restores the GP with its saved covariance parameters (no refit).
-bathymetry = BathymetryMap("vecchia_bathymetry1.pkl")
+bathymetry = BathymetryMap("vecchia_field.pkl")
 
 print("GPBoost model ready")
 
