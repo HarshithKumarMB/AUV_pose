@@ -29,7 +29,7 @@ import pandas as pd
 
 from build_dr_gt import INK, INK_2, SURFACE, save, style
 from data import load_gps
-from sonar_field import load_run
+from sonar_field import SOUNDINGS, load_run
 
 RANSAC_TOL = 0.3      # max distance from the ping's seabed line [m]
 RANSAC_ITERS = 60
@@ -53,18 +53,14 @@ def seabed_inliers(son):
             continue
         P = np.c_[u[lo:hi], w[lo:hi]]
         i, j = RNG.integers(0, hi - lo, (2, RANSAC_ITERS))
-        best = None
-        for k in range(RANSAC_ITERS):
-            d = P[j[k]] - P[i[k]]
-            n = np.hypot(*d)
-            if n < 0.5:
-                continue
-            dist = np.abs((P - P[i[k]]) @ np.array([-d[1], d[0]]) / n)
-            m = dist < RANSAC_TOL
-            if best is None or m.sum() > best.sum():
-                best = m
-        if best is not None and best.sum() >= MIN_INLIERS:
-            keep[lo:hi] = best
+        d = P[j] - P[i]                                   # one candidate line per row
+        n = np.hypot(d[:, 0], d[:, 1])
+        dist = np.abs(np.einsum("kpc,kc->kp", P[None] - P[i][:, None], np.c_[-d[:, 1], d[:, 0]]))
+        inliers = dist < RANSAC_TOL * n[:, None]
+        counts = np.where(n >= 0.5, inliers.sum(1), -1)   # skip near-degenerate pairs
+        k = counts.argmax()
+        if counts[k] >= MIN_INLIERS:
+            keep[lo:hi] = inliers[k]
     return keep
 
 
@@ -82,8 +78,8 @@ def rot_body_to_ned(roll, pitch, yaw):
 def beams(angle_rad, tilt, plane, side):
     """Unit beam directions in the body frame (FRD).
 
-    The fan is a vertical plane, rotated by `tilt` so that its negative-angle
-    edge points down; `plane` is "across" (body y-z) or "along" (body x-z),
+    The fan is a vertical plane, rotated by `tilt` [rad] so that its
+    negative-angle edge points down; `plane` is "across" (body y-z) or "along" (body x-z),
     and `side` (+1/-1) picks starboard/port or forward/aft.
     """
     lateral, down = side * np.sin(angle_rad + tilt), np.cos(angle_rad + tilt)
@@ -93,25 +89,24 @@ def beams(angle_rad, tilt, plane, side):
     return np.c_[lateral, zero, down]
 
 
-def project(pts, nav, mnt, tilt, plane, side):
+def project(pts, p, R, mnt, tilt_deg, plane, side):
     """Soundings (north, east, depth) for one mount geometry."""
     offset = np.array([mnt["mount_x"], mnt["mount_y"], mnt["mount_z"]])
     if plane == "across":
         offset[1] *= side
     body = offset + pts.range_m.values[:, None] * beams(
-        np.radians(pts.angle_deg.values), tilt, plane, side)
-    ned = np.einsum("nij,nj->ni", nav["R"], body)
-    return ned + nav["p"]
+        np.radians(pts.angle_deg.values), np.radians(tilt_deg), plane, side)
+    return np.einsum("nij,nj->ni", R, body) + p
 
 
 def nav_at(pts, gps, att):
-    """GPS position and ROV attitude interpolated to each return."""
+    """GPS position p (north, east, down) and ROV attitude R at each return."""
     p = np.c_[np.interp(pts.t, gps.time, gps.north),
               np.interp(pts.t, gps.time, gps.east),
               np.interp(pts.boot_s, att.boot_s, att.depth)]
     R = rot_body_to_ned(*(np.interp(pts.boot_s, att.boot_s, att[c])
                           for c in ("roll", "pitch", "yaw")))
-    return {"p": p, "R": R}
+    return p, R
 
 
 def pass_disagreement(ned, t):
@@ -120,10 +115,8 @@ def pass_disagreement(ned, t):
                        "j": np.floor(ned[:, 1] / CELL_FIT),
                        "k": np.floor(t / PASS_S), "d": ned[:, 2]})
     per_pass = df.groupby(["i", "j", "k"]).d.median()
-    spread = per_pass.groupby(level=[0, 1]).agg(lambda s: s.max() - s.min())
-    n_pass = per_pass.groupby(level=[0, 1]).size()
-    spread = spread[n_pass > 1]
-    return spread.median(), len(spread)
+    g = per_pass.groupby(level=[0, 1]).agg(["max", "min", "size"])
+    return (g["max"] - g["min"])[g["size"] > 1].median()
 
 
 def grid(ned, cell):
@@ -148,29 +141,25 @@ def main():
     pts = son[seabed_inliers(son)].reset_index(drop=True)
     print(f"seabed returns: {len(pts):,} of {len(son):,} "
           f"in {pts.ping_number.nunique()} of {son.ping_number.nunique()} pings")
-    nav = nav_at(pts, gps, att)
+    p, R = nav_at(pts, gps, att)
 
     # Mount geometry: the one under which separate passes agree best.
     sub = RNG.choice(len(pts), min(len(pts), 150_000), replace=False)
-    pts_s = pts.iloc[sub]
-    nav_s = {k: v[sub] for k, v in nav.items()}
-    results = []
-    for plane, side in itertools.product(("across", "along"), (1, -1)):
-        for tilt in np.radians(TILTS_DEG):
-            ned = project(pts_s, nav_s, mnt, tilt, plane, side)
-            spread, n = pass_disagreement(ned, pts_s.t.values)
-            results.append((spread, plane, side, np.degrees(tilt), n))
-    results.sort()
+    pts_s, p_s, R_s = pts.iloc[sub], p[sub], R[sub]
     print("best tilt per fan plane and side (median pass-to-pass depth spread):")
+    best = {}
     for plane, side in itertools.product(("across", "along"), (1, -1)):
-        b = min(r for r in results if r[1] == plane and r[2] == side)
-        print(f"  {plane:6s} side={side:+d}: tilt {b[3]:.0f} deg, {b[0]:.3f} m")
-    _, plane, side, tilt_deg, _ = results[0]
+        spreads = [pass_disagreement(project(pts_s, p_s, R_s, mnt, tilt, plane, side),
+                                     pts_s.t.values) for tilt in TILTS_DEG]
+        k = int(np.argmin(spreads))
+        best[plane, side] = (spreads[k], TILTS_DEG[k])
+        print(f"  {plane:6s} side={side:+d}: tilt {TILTS_DEG[k]:.0f} deg, {spreads[k]:.3f} m")
+    (plane, side), (_, tilt_deg) = min(best.items(), key=lambda kv: kv[1][0])
 
-    ned = project(pts, nav, mnt, np.radians(tilt_deg), plane, side)
+    ned = project(pts, p, R, mnt, tilt_deg, plane, side)
     pd.DataFrame({"x": ned[:, 1], "y": ned[:, 0], "sonar_depth": ned[:, 2]}
-                 ).to_csv("field_soundings.csv", index=False)
-    print(f"Saved field_soundings.csv ({len(ned):,} soundings), depth "
+                 ).to_csv(SOUNDINGS, index=False)
+    print(f"Saved {SOUNDINGS.name} ({len(ned):,} soundings), depth "
           f"{np.percentile(ned[:, 2], 1):.2f}..{np.percentile(ned[:, 2], 99):.2f} m (1-99 %)")
 
     med, std, extent = grid(ned, CELL_MAP)

@@ -3,15 +3,12 @@
 Clocks (checked on recording 2026-11-11-09-57.svlz):
 - Sonar CSV: the high 32 bits of timestamp_ms are a ms counter; the low 32
   bits are constant.
-- The .svlz header pairs the computer's os_uptime with a UTC timestamp.
 - MAVLink messages in the .svlz carry the autopilot's time_boot_ms.
-The first sonar ping and the first ATTITUDE message both sit at the start of
-the recording (both logs also end 2.5 s apart), so each clock is tied to
-os_uptime by its first sample:
-    os_uptime = counter_s + (header_os_uptime - first_counter_s)     (~4.5 s)
-    boot_s    = os_uptime + (first_boot_s - header_os_uptime)        (~-2.1 s)
-GPS time (load_gps, t = 0 at the first NMEA fix, 09:57:11 UTC) follows from
-the header's UTC timestamp.
+- The .svlz header gives the UTC time at which the recording started.
+The first sonar ping and the first ATTITUDE message both sit at that start
+(both logs also end 2.5 s apart), so each clock is anchored at its first
+sample. GPS time (load_gps, t = 0 at GPS_START_UTC) then follows from the
+header's UTC timestamp.
 """
 
 import gzip
@@ -24,11 +21,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from data import GPS_START_UTC
+
 DATA = Path(__file__).parent.parent / "data"
 SONAR_ZIP = DATA / "csv/raw_sonar/OneDrive_1_12-11-2026.zip"
 SONAR_MEMBER = "sonar_read3.csv"
 RECORDING = DATA / "sonar_recordings/2026-11-11-09-57.svlz"
-GPS_START_UTC = datetime.fromisoformat("2026-11-11T09:57:11+00:00")
+# Soundings handed from sonar_bathymetry.py to fit_field_gp.py.
+SOUNDINGS = Path(__file__).parent / "field_soundings.csv"
 
 _MSG = re.compile(rb'"message": \{(.*?)\n  \}', re.S)
 _KV = re.compile(rb'"(\w+)": ("[^"]*"|[-\d.eE]+)')
@@ -41,7 +41,8 @@ def read_recording():
     down, from GLOBAL_POSITION_INT relative_alt].
     """
     raw = gzip.open(RECORDING).read()
-    header, _ = json.JSONDecoder().raw_decode(raw[raw.index(b"{"):].decode("latin-1"))
+    start = raw.index(b"{")
+    header, _ = json.JSONDecoder().raw_decode(raw[start:start + 1_000_000].decode("latin-1"))
 
     att, pos = [], []
     for block in _MSG.findall(raw):
@@ -71,9 +72,8 @@ def load_run():
         son = pd.read_csv(f, usecols=["ping_number", "timestamp_ms", "angle_deg",
                                       "range_m", "power"])
     counter_s = (son.pop("timestamp_ms").values >> 32) / 1000.0
-    os_up = float(header["os_uptime"])
-    os_s = counter_s + (os_up - counter_s.min())
-    son["boot_s"] = os_s + (att.boot_s.iloc[0] - os_up)
+    since_start = counter_s - counter_s.min()
     utc0 = datetime.fromisoformat(header["timestamp"].replace("Z", "+00:00"))
-    son["t"] = os_s - os_up + (utc0 - GPS_START_UTC).total_seconds()
+    son["boot_s"] = since_start + att.boot_s.iloc[0]
+    son["t"] = since_start + (utc0 - GPS_START_UTC).total_seconds()
     return son, att, header["session_devices"][0]["options"]

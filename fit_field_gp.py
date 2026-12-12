@@ -1,7 +1,7 @@
 """Vecchia GP bathymetry map from the field soundings (sonar_read3).
 
 Same model as gp.py (Matern 3/2, Vecchia, standardized inputs, altitude
-positive up) and the same checkpoint layout, so BathymetryMap can load it.
+positive up), saved in the checkpoint layout BathymetryMap reads.
 
 Soundings are first averaged into THIN_CELL cells (median), which keeps the
 fit tractable and evens out the much denser near-track coverage.
@@ -10,8 +10,8 @@ Error estimate: random HOLD_BLOCK blocks are left out, the GP is fitted on
 the rest and scored on the held-out cells. The saved map is then fitted on
 all cells.
 
-Reads field_soundings.csv (sonar_bathymetry.py). Writes vecchia_field.pkl and
-imgs/field_gp.png.
+Reads field_soundings.csv (sonar_bathymetry.py). Writes the BathymetryMap
+CHECKPOINT (vecchia_field.pkl) and imgs/field_gp.png.
 """
 
 import pickle
@@ -22,8 +22,10 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+from bathymetry_map import CHECKPOINT, COV_FCT_SHAPE, COV_FUNCTION, BathymetryMap
 from build_dr_gt import INK, SURFACE, save, style
 from data import load_gps
+from sonar_field import SOUNDINGS
 
 THIN_CELL = 0.2       # [m]
 HOLD_BLOCK = 2.0      # [m]
@@ -45,52 +47,43 @@ def thin(path):
 
 
 def fit(df):
-    X = df[["x", "y"]].values.astype(np.float64)
-    y = df.alt.values.astype(np.float64)
-    xs = StandardScaler().fit(X)
-    y_mean, y_std = y.mean(), y.std()
-    model = gpb.GPModel(gp_coords=xs.transform(X), cov_function="matern",
-                        cov_fct_shape=1.5, gp_approx="vecchia",
+    """Fitted model and its checkpoint dict (the layout BathymetryMap reads)."""
+    xs = StandardScaler().fit(df[["x", "y"]].values)
+    X = xs.transform(df[["x", "y"]].values)
+    y_mean, y_std = df.alt.mean(), df.alt.std(ddof=0)
+    y = (df.alt.values - y_mean) / y_std
+    model = gpb.GPModel(gp_coords=X, cov_function=COV_FUNCTION,
+                        cov_fct_shape=COV_FCT_SHAPE, gp_approx="vecchia",
                         num_neighbors=N_NEIGHBORS)
-    model.fit(y=(y - y_mean) / y_std)
-    return {"model": model, "x_scaler": xs, "y_mean": y_mean, "y_std": y_std,
-            "X_scaled": xs.transform(X), "y_scaled": (y - y_mean) / y_std}
-
-
-def predict(f, xy, var=False):
-    p = f["model"].predict(gp_coords_pred=f["x_scaler"].transform(xy),
-                           predict_var=var, predict_response=False)
-    mu = np.asarray(p["mu"]) * f["y_std"] + f["y_mean"]
-    if not var:
-        return mu
-    return mu, np.sqrt(np.asarray(p["var"])) * f["y_std"]
+    model.fit(y=y)
+    return model, {"X_scaled": X, "y_scaled": y, "x_scaler": xs, "y_mean": y_mean,
+                   "y_std": y_std, "cov_pars": model.get_cov_pars(),
+                   "n_neighbors": N_NEIGHBORS}
 
 
 def main():
-    cells = thin("field_soundings.csv")
-    blocks = pd.Series(list(zip(np.floor(cells.x / HOLD_BLOCK).astype(int),
-                                np.floor(cells.y / HOLD_BLOCK).astype(int))))
-    uniq = blocks.unique()
-    held = set(map(tuple, uniq[RNG.random(len(uniq)) < HOLD_FRAC]))
-    test = blocks.isin(held).values
-    err = predict(fit(cells[~test]), cells.loc[test, ["x", "y"]].values) - cells.alt.values[test]
+    cells = thin(SOUNDINGS)
+    blocks = cells.groupby([np.floor(cells.x / HOLD_BLOCK),
+                            np.floor(cells.y / HOLD_BLOCK)], sort=False).ngroup().values
+    test = (RNG.random(blocks.max() + 1) < HOLD_FRAC)[blocks]
+    model, ckpt = fit(cells[~test])
+    xy = ckpt["x_scaler"].transform(cells.loc[test, ["x", "y"]].values)
+    mu = model.predict(gp_coords_pred=xy, predict_var=False, predict_response=False)["mu"]
+    err = np.asarray(mu) * ckpt["y_std"] + ckpt["y_mean"] - cells.alt.values[test]
     rmse = np.sqrt(np.mean(err ** 2))
     print(f"{len(cells):,} cells of {THIN_CELL} m; holdout {test.sum():,} cells in "
-          f"{len(held)} of {len(uniq)} blocks: RMSE {rmse:.3f} m, "
+          f"{len(np.unique(blocks[test]))} of {blocks.max() + 1} blocks: RMSE {rmse:.3f} m, "
           f"median |err| {np.median(np.abs(err)):.3f} m")
 
-    full = fit(cells)
-    ckpt = {k: full[k] for k in ("X_scaled", "y_scaled", "x_scaler", "y_mean", "y_std")}
-    ckpt.update(cov_pars=full["model"].get_cov_pars(), n_neighbors=N_NEIGHBORS)
-    with open("vecchia_field.pkl", "wb") as fh:
-        pickle.dump(ckpt, fh)
-    print("Saved vecchia_field.pkl")
+    with open(CHECKPOINT, "wb") as fh:
+        pickle.dump(fit(cells)[1], fh)
+    print(f"Saved {CHECKPOINT.name}")
 
     e = np.arange(cells.x.min(), cells.x.max(), GRID_CELL)
     n = np.arange(cells.y.min(), cells.y.max(), GRID_CELL)
     E, N = np.meshgrid(e, n)
-    mu, sd = predict(full, np.c_[E.ravel(), N.ravel()], var=True)
-    depth = np.where(sd < STD_MASK, -mu, np.nan).reshape(E.shape)
+    alt, sd = BathymetryMap(CHECKPOINT).altitude(E.ravel(), N.ravel())
+    depth = np.where(sd < STD_MASK, -alt, np.nan).reshape(E.shape)
     sd = sd.reshape(E.shape)
 
     gps = load_gps()

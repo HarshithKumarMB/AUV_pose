@@ -1,10 +1,10 @@
-"""Vecchia GP bathymetry map restored from a gp.py checkpoint.
+"""Vecchia GP bathymetry map restored from a checkpoint.
 
-The checkpoint (e.g. vecchia_field.pkl from fit_field_gp.py) holds the training data, the
-scalers and the fitted covariance parameters. The model is rebuilt with those
-parameters fixed; it is not refitted.
+The checkpoint (CHECKPOINT, written by fit_field_gp.py) holds the training
+data, the scalers and the fitted covariance parameters. The model is rebuilt
+with those parameters fixed; it is not refitted.
 
-Frames and units, as written by gp.py:
+Frames and units:
 - Inputs are (easting, northing) in local metres, in that column order.
 - The output is altitude in metres, positive up (seabed below surface < 0).
 
@@ -13,17 +13,19 @@ positive down) used by the navigation code.
 """
 
 import pickle
+from pathlib import Path
 
 import gpboost as gpb
 import numpy as np
 
-# gp.py fits Matern 3/2; the checkpoint does not store the kernel.
+CHECKPOINT = Path(__file__).parent / "vecchia_field.pkl"
+# Matern 3/2; the checkpoint does not store the kernel, so writers import these.
 COV_FUNCTION = "matern"
 COV_FCT_SHAPE = 1.5
 
 
 class BathymetryMap:
-    def __init__(self, path="vecchia_field.pkl"):
+    def __init__(self, path=CHECKPOINT):
         with open(path, "rb") as f:
             ckpt = pickle.load(f)
 
