@@ -17,13 +17,18 @@ That prints the numbers below and writes `imgs/imu_vs_gps_displacement_change.pn
 
 ## Evidence
 
-### 1. The GPS is real, quantised GPS output
+### 1. The GPS log is rounded
 - North positions are whole multiples of 0.1853 m, which is 1e-4 arcmin of
   latitude (the NMEA GGA resolution). The largest deviation from a whole
   multiple is 0.027 quanta.
 - East positions are whole multiples of 0.1044 m, the same 1e-4 arcmin of
-  longitude at 55.72° N.
+  longitude at the site (55.86° N).
 - Height changes in steps of 0.1 m, also the GGA resolution.
+- Source: the GGA messages in `../data/csv/field.csv` (the GPS's NMEA log)
+  store latitude and longitude as `ddmm.mmmm` (e.g. `5551.4341,N`) and
+  altitude to 0.1 m. `gps_ned(in).csv` is those fixes converted to metres from
+  the first fix (checked: 286 fixes each, agreeing to 5 mm north, 0 mm down and
+  8 cm east; the east difference fits a different Earth model).
 
 ### 2. The IMU predicts the GPS displacement change exactly
 Over each 2 s window, the GPS displacement change `p[k+1] − 2p[k] + p[k−1]`
@@ -85,8 +90,8 @@ The 2026-12-10 session said `az` did not follow the GPS height. That was wrong.
 horizontal axes match theirs (0.22 mm). The session's test treated `az` as
 *up*, which flips the sign and gives a mismatch of 0.17 m.
 
-The same sign convention is still in `build_dr_gt.py:88` (`g − imu.az` used as
-down). The `FLAT` constraint hides it, because depth is held at 0.
+`build_dr_gt.py` had the same flipped sign (`g − imu.az` used as down); it now
+uses `imu.az − g`. The `FLAT` constraint had hidden it, since depth is held at 0.
 
 The earlier horizontal mismatch of about 4 mm came from rotating `ax`/`ay` by
 the fitted 358° heading. With no rotation, the mismatch is 0.2–0.3 mm.

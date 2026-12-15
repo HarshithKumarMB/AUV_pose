@@ -2,7 +2,7 @@
 
 The IMU (100 Hz) drives the prediction; GPS NED positions (1 Hz) are the
 measurements. The IMU accelerations were already rotated into the GPS frame
-during preprocessing (ax = north, ay = east, az = up incl. gravity), so no
+during preprocessing (ax = north, ay = east, az = down incl. gravity), so no
 attitude is estimated and the model is linear.
 
 State (9): pN pE pD | vN vE vD | b_aN b_aE b_aD
@@ -82,10 +82,11 @@ def gps_index(imu_t, gps):
 def nav_accel(imu):
     """Kinematic acceleration in NED from the frame-aligned IMU (before bias).
 
-    ax, ay are north/east; az is 'up' and includes gravity (~ +g at rest).
+    ax, ay are north/east; az is 'down' and includes gravity (~ +g at rest),
+    so az - g is the down acceleration (checked in check_imu_from_gps.py).
     """
     g = imu.az[imu.time < T_STILL].mean()       # gravity as read while still
-    return np.column_stack([imu.ax, imu.ay, g - imu.az])
+    return np.column_stack([imu.ax, imu.ay, imu.az - g])
 
 
 def stationary_biases(imu):

@@ -286,8 +286,8 @@ print(f"GPS samples : {len(gps_df)}")
 ###############################################################################
 # GRAVITY AND ACCELEROMETER BIAS FROM THE STATIONARY START
 #
-# ax, ay are north/east; az is up and includes gravity. Gravity is taken as
-# the mean az while still; the state z is NED down, so a_down = g - az.
+# ax, ay are north/east; az is down and includes gravity (~ +g at rest), so
+# a_down = az - g, with g the mean az while still (see check_imu_from_gps.py).
 ###############################################################################
 
 still = imu_df["time"] < T_STILL
@@ -295,7 +295,7 @@ g_still = imu_df.loc[still, "az"].mean()
 acc_ned = np.column_stack([
     imu_df["ax"].values,
     imu_df["ay"].values,
-    g_still - imu_df["az"].values
+    imu_df["az"].values - g_still
 ])
 bias0 = acc_ned[still.values].mean(axis=0)   # down is 0 by construction
 
@@ -446,11 +446,14 @@ smoothed_x, smoothed_P = ekf.rts_smoother()
 
 smooth_results = []
 
+# One smoothed state per GPS epoch, so take the times of those epochs.
+epoch_times = ekf_df.loc[ekf_df["gps_update"] == 1, "time"].values
+
 for k, x in enumerate(smoothed_x):
 
     entry = {
 
-        "time": ekf_df.iloc[k]["time"],
+        "time": epoch_times[k],
 
         "x": x[0],
         "y": x[1],

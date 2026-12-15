@@ -3,9 +3,10 @@
 Reproduces and extends the evidence from the 2026-12-10 analysis (notes in
 imu_from_gps_evidence.md):
 
-1. The GPS is real GPS output: N/E are whole multiples of the NMEA
-   resolution (1e-4 arcmin = 0.185 m north, 0.104 m east at 55.7 N) and the
-   height moves in 0.1 m steps.
+1. The GPS log is rounded: N/E are whole multiples of the NMEA resolution
+   (1e-4 arcmin = 0.185 m north, 0.104 m east at 55.86 N, as stored in the
+   GGA messages of ../data/csv/field.csv) and the height moves in 0.1 m
+   steps.
 2. Over every 2 s window, the IMU-predicted change in velocity (triangle-
    weighted integral of the acceleration) matches the GPS displacement change
    p[k+1] - 2 p[k] + p[k-1] to well under a millimetre on all three axes
